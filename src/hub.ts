@@ -5,6 +5,7 @@ import { statement } from './db';
 import { serveApi } from './http';
 import { json, limited } from './web';
 import { isValidClientId } from './sync/sync.const';
+import { consumeWsTicket, verifyWsTicket } from './sync/ws-ticket';
 import { prune } from './sync/sync.service';
 import { touchStatement } from './sync/storage';
 
@@ -113,8 +114,23 @@ export class AccountHub extends DurableObject<Settings> {
         )
           return serveApi(req);
         const ws =
+          req.method === 'GET' &&
           u.pathname === '/api/sync/ws' &&
           req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+        const ticket = ws && u.searchParams.get('ticket');
+        if (ticket) {
+          const client = u.searchParams.get('clientId');
+          if (!isValidClientId(client)) return rejectedSocket(4001, 'Invalid clientId');
+          const claims = verifyWsTicket(this.env.AUTH_SECRET, ticket, client);
+          if (!claims || !consumeWsTicket(this.ctx.storage.sql, claims))
+            return rejectedSocket(4001, 'Invalid ticket');
+          const version = await statement(
+            'SELECT token_version FROM users WHERE id=?',
+            claims.userId,
+          ).first<number>('token_version');
+          if (version !== claims.tokenVersion) return rejectedSocket(4003, 'Invalid token');
+          return this.acceptClient(claims, client);
+        }
         const user = await identify(ws ? (u.searchParams.get('token') ?? '') : authorization(req));
         if (!user)
           return ws ? rejectedSocket(4003, 'Invalid token') : json({ error: 'Invalid token' }, 401);
@@ -176,7 +192,7 @@ export class AccountHub extends DurableObject<Settings> {
       else if (info.client !== exclude) send(socket, msg);
     }
   }
-  private async acceptClient(user: Identity, client: string) {
+  private async acceptClient(user: Pick<Identity, 'userId' | 'tokenVersion'>, client: string) {
     if (!isValidClientId(client)) return rejectedSocket(4001, 'Invalid clientId');
     const now = Date.now();
     const peers = this.ctx.getWebSockets(client);

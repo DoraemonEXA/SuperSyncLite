@@ -3,6 +3,9 @@ import { Readable } from 'node:stream';
 import { STATUS_CODES } from 'node:http';
 import { settings } from './context';
 import { syncRoutes } from './sync/sync.routes';
+import { isValidClientId } from './sync/sync.const';
+import { issueWsTicket, WS_TICKET_TTL_MS } from './sync/ws-ticket';
+import { authenticate, getAuthUser } from './middleware';
 import { connectRoutes } from './connect/connect.routes';
 import { captureRoutes, captureMcpRoutes } from './capture';
 import { captureOAuthRoutes } from './capture/capture-oauth.routes';
@@ -125,6 +128,47 @@ async function build(): Promise<Route[]> {
   const routes: Route[] = [];
   // Upstream route modules use only this registration, parser, hook and reply surface.
   const group = (prefix = '') => new Group(routes, prefix) as unknown as FastifyInstance;
+  group().get('/api/server-info', async () => {
+    const url = env.PLAINSPACE_URL?.trim().replace(/\/+$/, '');
+    if (!url) return { plainspaceUrl: null };
+    if (!/^https:\/\/[^\\/?#@\s]+$/i.test(url) || !URL.canParse(url))
+      throw new Error('PLAINSPACE_URL must be an HTTPS origin');
+    return { plainspaceUrl: url };
+  });
+  // dispatch applies both WebSocket rate limits before authentication. Issuing
+  // a ticket needs only the device identity, with no account queue round trip.
+  const tickets = group('/api/sync');
+  tickets.addContentTypeParser(
+    'application/json',
+    { parseAs: 'string' },
+    (_req, body: string, done) => {
+      try {
+        done(null, JSON.parse(body));
+      } catch {
+        const message = body
+          ? "Body is not valid JSON but content-type is set to 'application/json'"
+          : "Body cannot be empty when content-type is set to 'application/json'";
+        done(
+          Object.assign(new Error(message), {
+            statusCode: 400,
+            code: body ? 'FST_ERR_CTP_INVALID_JSON_BODY' : 'FST_ERR_CTP_EMPTY_JSON_BODY',
+          }),
+        );
+      }
+    },
+  );
+  tickets.post<{ Querystring: { clientId: string | null } }>(
+    '/ws-ticket',
+    { preHandler: authenticate, config: { rateLimit: false }, bodyLimit: 20 * 1024 * 1024 },
+    async (req, reply) => {
+      const { clientId } = req.query;
+      if (!isValidClientId(clientId)) return reply.code(400).send({ error: 'Invalid clientId' });
+      const ticket = issueWsTicket(settings().AUTH_SECRET, getAuthUser(req), clientId);
+      return reply
+        .header('Cache-Control', 'no-store')
+        .send({ ticket, expiresInMs: WS_TICKET_TTL_MS });
+    },
+  );
   await syncRoutes(group('/api/sync'));
   await connectRoutes(group('/api/connect'));
   if (env.CAPTURE_CONNECTOR_ENABLED === 'true') {
@@ -183,7 +227,7 @@ async function parseBody(req: Request, r: FastifyRequest, reply: FastifyReply, r
   );
 }
 let routes: Promise<Route[]> | undefined;
-export async function serveApi(req: Request) {
+export async function serveApi(req: Request, query?: Record<string, string | null>) {
   const url = new URL(req.url),
     reply = new Reply();
   const route = (await (routes ??= build())).find(
@@ -204,7 +248,7 @@ export async function serveApi(req: Request) {
     method: req.method,
     routeOptions: { url: route.path },
     params: route.pattern.exec(url)!.pathname.groups,
-    query: Object.fromEntries(url.searchParams),
+    query: query ?? Object.fromEntries(url.searchParams),
     body: undefined,
   } as unknown as FastifyRequest;
   const res = reply as unknown as FastifyReply;

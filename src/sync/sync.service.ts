@@ -1,6 +1,7 @@
 import { statement } from '../db';
 import { DEFAULT_SYNC_CONFIG, RETENTION_MS, type Operation, type UploadResult } from './sync.types';
 import { readPage, touchStatement, wipeDataset } from './storage';
+import { storageUsageSql } from './operation-queries';
 import { upload, validator } from './upload';
 import {
   readReceipt,
@@ -9,13 +10,7 @@ import {
 } from './services/request-deduplication.service';
 import { limited } from '../web';
 import { EncryptedOpsNotSupportedError } from './services/snapshot.service';
-const usage = async (id: number) =>
-  Number(
-    await statement(
-      'SELECT coalesce(sum(size),0) AS bytes FROM operations WHERE user_id=?',
-      id,
-    ).first('bytes'),
-  );
+const usage = async (id: number) => Number(await statement(storageUsageSql, id).first('bytes'));
 const quota = 100 * 1024 * 1024;
 const descriptions: Record<string, string> = {
   SYNC_IMPORT: 'Full sync import',

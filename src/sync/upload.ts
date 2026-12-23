@@ -1,6 +1,7 @@
 import { settings } from '../context';
 import { statement } from '../db';
 import { candidate, touchStatement, type StoredRow } from './storage';
+import { latestEntityOpsSql } from './operation-queries';
 import {
   DEFAULT_SYNC_CONFIG,
   createStateReplacementRequiredResults,
@@ -22,6 +23,25 @@ import { ValidationService } from './services/validation.service';
 import { computeOpStorageBytes } from './sync.const';
 export const validator = new ValidationService(DEFAULT_SYNC_CONFIG);
 const keyOf = (type: string, id: string) => JSON.stringify([type, id]);
+const ENTITY_PAGE_SIZE = 256;
+
+async function loadLatestEntities(id: number, keys: string[]) {
+  const entities = new Map<string, Operation>();
+  for (let start = 0; start < keys.length; start += ENTITY_PAGE_SIZE) {
+    // Each key is already a JSON pair. Positions refer to this page only.
+    const page = keys.slice(start, start + ENTITY_PAGE_SIZE);
+    const { results } = await statement(latestEntityOpsSql, id, '[' + page.join(',') + ']').all<{
+      meta: string;
+      positions: string;
+    }>();
+    for (const row of results) {
+      const op: Operation = JSON.parse(row.meta);
+      for (const position of JSON.parse(row.positions)) entities.set(page[position], op);
+    }
+  }
+  return entities;
+}
+
 // Group small operations so a full 100-operation client batch takes a few D1
 // statements. The three tables use only JSON-compatible scalar columns.
 function insertRows(
@@ -62,14 +82,13 @@ export async function upload(
 ): Promise<UploadResult[]> {
   // Each user's HTTP operations are serialized in its AccountHub. D1 also guards
   // the allocation counter and operation IDs, including collisions across users.
-  const allocated = await statement('SELECT last_seq FROM users WHERE id=?', id).first<number>(
-    'last_seq',
-  );
-  if (allocated === null) throw new Error('Unknown account');
-  if (
-    cursor !== undefined &&
-    (await statement('SELECT 1 FROM users WHERE id=? AND replacement_seq>?', id, cursor).first())
-  )
+  const account = await statement(
+    'SELECT last_seq, replacement_seq FROM users WHERE id=?',
+    id,
+  ).first<{ last_seq: number; replacement_seq: number }>();
+  if (!account) throw new Error('Unknown account');
+  const allocated = account.last_seq;
+  if (cursor !== undefined && account.replacement_seq > cursor)
     return createStateReplacementRequiredResults(ops);
   if (ops.some((op) => op.opType === 'REPAIR') && !legacy && repairBase !== allocated) {
     return ops.map((op) =>
@@ -96,30 +115,20 @@ export async function upload(
   ).results;
   const saved = new Map(collisions.map((r) => [r.id, candidate(r)]));
   const valid = ops.map((op) => validator.validateOp(op, client));
-  const pairs = ops.flatMap((op, i) =>
-    valid[i].valid ? getConflictEntityIds(op).map((e) => [op.entityType, e]) : [],
-  );
-  const entities = new Map<string, Operation>();
-  // Bound D1 parameters and return each matching operation's metadata once per page.
-  for (let start = 0; !clean && start < pairs.length; start += 256) {
-    const { results } = await statement(
-      `WITH wanted AS (
-          SELECT DISTINCT json_extract(value,'$[0]') AS t,json_extract(value,'$[1]') AS e FROM json_each(?)
-        ), latest AS (
-          SELECT t,e,max(seq) AS seq FROM wanted JOIN entities
-          ON user_id=? AND entity_type=t AND entity_id=e GROUP BY t,e
-        )
-        SELECT o.meta,json_group_array(json_array(t,e)) AS keys FROM latest
-        JOIN operations o ON o.user_id=? AND o.seq=latest.seq GROUP BY o.seq`,
-      JSON.stringify(pairs.slice(start, start + 256)),
-      id,
-      id,
-    ).all<{ meta: string; keys: string }>();
-    for (const row of results) {
-      const op: Operation = JSON.parse(row.meta);
-      for (const [type, id] of JSON.parse(row.keys)) entities.set(keyOf(type, id), op);
+  const wanted = new Set<string>();
+  if (!clean) {
+    for (const [i, op] of ops.entries()) {
+      if (
+        !valid[i].valid ||
+        saved.has(op.id) ||
+        occupied?.has(op.id) ||
+        isFullStateOpType(op.opType)
+      )
+        continue;
+      for (const entity of getConflictEntityIds(op)) wanted.add(keyOf(op.entityType, entity));
     }
   }
+  const entities = await loadLatestEntities(id, [...wanted]);
   const fullClock: VectorClock = Object.create(null);
   let author = clean
     ? undefined

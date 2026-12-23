@@ -1,5 +1,6 @@
 import { statement } from '../db';
 import { settings } from '../context';
+import { retainedBoundsSql } from './operation-queries';
 import {
   type DuplicateOperationCandidate,
   type Operation,
@@ -56,10 +57,10 @@ export async function readPage(
   limit: number,
   metadata = true,
 ) {
-  const bounds = await statement(
-    'SELECT min(seq) AS lo,max(seq) AS hi FROM operations WHERE user_id=?',
-    id,
-  ).first<{ lo: number | null; hi: number | null }>();
+  const bounds = await statement(retainedBoundsSql, id).first<{
+    lo: number | null;
+    hi: number | null;
+  }>();
   const latestSeq = bounds?.hi ?? 0;
   const boundary = await statement(
     'SELECT * FROM operations WHERE user_id=? AND causal=1 ORDER BY seq DESC LIMIT 1',

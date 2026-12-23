@@ -8,9 +8,13 @@ import { newEnrollment } from '../src/credentials.ts';
 import { currentCode } from './totp.mjs';
 import assert from 'node:assert/strict';
 if (!process.env.SUPER_SYNC_CLIENT_DIR)
-  throw new Error('Set SUPER_SYNC_CLIENT_DIR to the extracted v20.1.0 assets/public directory');
+  throw new Error('Set SUPER_SYNC_CLIENT_DIR to the extracted v20.4.0 assets/public directory');
 const root = resolve(process.env.SUPER_SYNC_CLIENT_DIR);
+const legacyRoot = process.env.SUPER_SYNC_LEGACY_CLIENT_DIR
+  ? resolve(process.env.SUPER_SYNC_LEGACY_CLIENT_DIR)
+  : undefined;
 await readFile(resolve(root, 'index.html'));
+if (legacyRoot) await readFile(resolve(legacyRoot, 'index.html'));
 const mime = {
   '.html': 'text/html',
   '.js': 'text/javascript',
@@ -22,9 +26,18 @@ const mime = {
 };
 const site = createServer(async (req, res) => {
   try {
-    const file = resolve(root, '.' + decodeURIComponent(new URL(req.url, 'http://local').pathname));
-    if (file !== root && !file.startsWith(root + sep)) throw Error();
-    const f = file === root ? resolve(root, 'index.html') : file;
+    const useLegacy =
+      legacyRoot &&
+      (req.headers.cookie ?? '')
+        .split(';')
+        .some((part) => part.trim() === 'super-sync-legacy-client=1');
+    const assetRoot = useLegacy ? legacyRoot : root;
+    const file = resolve(
+      assetRoot,
+      '.' + decodeURIComponent(new URL(req.url, 'http://local').pathname),
+    );
+    if (file !== assetRoot && !file.startsWith(assetRoot + sep)) throw Error();
+    const f = file === assetRoot ? resolve(assetRoot, 'index.html') : file;
     res.setHeader('Content-Type', mime[extname(f)] ?? 'application/octet-stream');
     res.end(await readFile(f));
   } catch {
@@ -57,20 +70,54 @@ try {
   });
   const errors = [];
   let portalTokenRequests = 0;
-  async function client() {
+  function observeSync(page, legacy = false) {
+    const authModes = new Set();
+    let issued = false;
+    const connected = Promise.withResolvers();
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('response', (res) => {
+      if (
+        res.request().method() === 'POST' &&
+        new URL(res.url()).pathname === '/api/sync/ws-ticket'
+      )
+        issued = res.status() === 200;
+    });
+    page.on('websocket', (socket) => {
+      const url = new URL(socket.url());
+      if (url.pathname !== '/api/sync/ws') return;
+      const ticket = url.searchParams.has('ticket');
+      const token = url.searchParams.has('token');
+      authModes.add(ticket === token ? 'invalid' : ticket ? 'ticket' : 'token');
+      socket.once('framereceived', ({ payload }) => connected.resolve(JSON.parse(payload).type));
+    });
+    return async () => {
+      const timeout = setTimeout(() => connected.reject(new Error('No WebSocket greeting')), 15000);
+      try {
+        assert.equal(await connected.promise, 'connected');
+        assert.deepEqual(authModes, new Set([legacy ? 'token' : 'ticket']));
+        assert.equal(issued, !legacy);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+  }
+  async function client({ legacy = false } = {}) {
     const context = await browser.newContext({ locale: 'en-US' });
+    if (legacy) {
+      await context.addCookies([{ name: 'super-sync-legacy-client', value: '1', url: appUrl }]);
+    }
     context.on('request', (req) => {
       if (req.method() === 'POST' && req.url() === addr + '/web/token') portalTokenRequests++;
     });
-    context.on('page', (p) => p.on('pageerror', (err) => errors.push(err.message)));
     const page = await context.newPage();
+    const checkSocket = observeSync(page, legacy);
     await page.goto(appUrl);
     await page.getByRole('button', { name: 'Sync!', exact: true }).click();
     await page.getByRole('button', { name: 'Change server', exact: true }).click();
     await page.locator('input[type=url]').fill(addr);
     const popup = context.waitForEvent('page');
     await page.getByRole('button', { name: 'Sign in with SuperSync', exact: true }).click();
-    return { page, approval: await popup };
+    return { page, approval: await popup, checkSocket };
   }
   async function approve({ approval }, offset) {
     await approval.getByLabel('用户名', { exact: true }).fill('demo');
@@ -86,7 +133,7 @@ try {
     await page.keyboard.press('Escape');
     await page.getByText(title, { exact: true }).first().waitFor();
   }
-  const [a, b] = await Promise.all([client(), client()]);
+  const [a, b] = await Promise.all([client(), client({ legacy: !!legacyRoot })]);
   await approve(a, -1);
   await approve(b, 0);
   const pass = randomBytes(16).toString('hex');
@@ -96,8 +143,8 @@ try {
   await a.page.getByRole('button', { name: 'Set Password', exact: true }).click();
   await a.page.getByRole('button', { name: 'Back to my tasks' }).click();
   await a.page
-    .getByRole('button', { name: /Add more/ })
-    .first()
+    .getByRole('button', { name: /Add task/i })
+    .last()
     .click();
   const first = 'From device A ' + crypto.randomUUID(),
     second = 'From device B ' + crypto.randomUUID();
@@ -114,6 +161,7 @@ try {
   await b.page.keyboard.press('Shift+A');
   await addTask(b.page, second);
   await a.page.getByText(second, { exact: true }).first().waitFor({ timeout: 90000 });
+  await Promise.all([a.checkSocket(), b.checkSocket()]);
   const portal = await a.page.context().newPage();
   await portal.goto(addr);
   const generate = portal.getByRole('button', { name: '生成 Access Token' });
@@ -143,7 +191,7 @@ try {
   assert.ok(token.length > 0, 'Portal returned an empty token');
   assert.notEqual(token, oldToken);
   const manual = await browser.newPage({ locale: 'en-US' });
-  manual.on('pageerror', (err) => errors.push(err.message));
+  const checkManualSocket = observeSync(manual);
   await manual.goto(appUrl);
   await manual.getByRole('button', { name: 'Sync!', exact: true }).click();
   await manual.getByRole('button', { name: 'Use WebDAV, Dropbox or a folder' }).click();
@@ -161,9 +209,10 @@ try {
   await manual.locator('input[type=password]').first().fill(pass, { timeout: 60000 });
   await manual.getByRole('button', { name: 'Unlock', exact: true }).click();
   await manual.getByText(second, { exact: true }).first().waitFor({ timeout: 60000 });
+  await checkManualSocket();
   assert.deepEqual(errors, []);
   console.log(
-    'Verified two TOTP pairings, bidirectional encrypted sync, portal token revocation, and manual reconnection with a regenerated token in the released web client.',
+    `Verified two TOTP pairings, bidirectional encrypted sync${legacyRoot ? ' across v20.4.0 and v20.1.0' : ''}, WebSocket authentication, portal token revocation, and manual reconnection with a regenerated token in the released web client.`,
   );
 } finally {
   await browser?.close();

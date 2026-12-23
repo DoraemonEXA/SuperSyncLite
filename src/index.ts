@@ -2,6 +2,7 @@ import { scope, type Settings } from './context';
 import { authorization, checkToken } from './auth';
 import { rejectedSocket } from './hub';
 import { isValidClientId } from './sync/sync.const';
+import { verifyWsTicket } from './sync/ws-ticket';
 import { serveApi } from './http';
 import { web, json, limited } from './web';
 import { deleteExpiredCaptures } from './capture/capture-queue.store';
@@ -27,16 +28,23 @@ async function dispatch(req: Request, env: Settings) {
   }
   if (path.startsWith('/web/')) return web(req, path);
   if (path.startsWith('/api/sync/') || path === '/api/replace-token' || path === '/api/account') {
-    const ws = path === '/api/sync/ws' && req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+    const ws =
+      req.method === 'GET' &&
+      path === '/api/sync/ws' &&
+      req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+    const issueTicket = req.method === 'POST' && path === '/api/sync/ws-ticket';
     const token = ws ? u.searchParams.get('token') : authorization(req);
-    if (ws) {
-      const ip = req.headers.get('CF-Connecting-IP') ?? 'local',
-        client = u.searchParams.get('clientId');
-      const ipWait = await limited('ws-ip:' + ip, 10000, 900000);
+    if (ws || issueTicket) {
+      // A single connection makes both requests. Keep their budgets independent.
+      const bucket = issueTicket ? 'ws-ticket' : 'ws';
+      const ip = req.headers.get('CF-Connecting-IP') ?? 'local';
+      const ids = u.searchParams.getAll('clientId');
+      const client = ids.length === 1 ? ids[0] : null;
+      const ipWait = await limited(bucket + '-ip:' + ip, 10000, 900000);
       const wait =
         ipWait ||
         (await limited(
-          'ws-client:' + ip + (isValidClientId(client) ? ':' + client : ''),
+          bucket + '-client:' + ip + (isValidClientId(client) ? ':' + client : ''),
           120,
           60000,
         ));
@@ -50,9 +58,22 @@ async function dispatch(req: Request, env: Settings) {
           429,
           { 'Retry-After': String(wait) },
         );
+      // Rate limiting and authentication must agree on the same single clientId.
+      if (issueTicket) return serveApi(req, { clientId: client });
+      const tickets = u.searchParams.getAll('ticket');
+      if (tickets.length > 1) return rejectedSocket(4001, 'Invalid ticket');
+      const ticket = tickets[0];
+      if (!ticket && !token) return rejectedSocket(4001, 'Missing token');
+      if (!isValidClientId(client)) return rejectedSocket(4001, 'Invalid clientId');
+      if (ticket) {
+        // Authenticate the routing key before selecting an account. Only the
+        // hub consumes the ticket, after any queued account changes finish.
+        const claims = verifyWsTicket(env.AUTH_SECRET, ticket, client);
+        if (!claims) return rejectedSocket(4001, 'Invalid ticket');
+        return env.ACCOUNTS.getByName(String(claims.userId)).fetch(req);
+      }
+      if (u.searchParams.getAll('token').length > 1) return rejectedSocket(4003, 'Invalid token');
     }
-    if (ws && (!token || !isValidClientId(u.searchParams.get('clientId'))))
-      return rejectedSocket(4001, !token ? 'Missing token' : 'Invalid clientId');
     const { user, error } = token
       ? await checkToken(token)
       : { user: null, error: 'Missing or invalid Authorization header' };

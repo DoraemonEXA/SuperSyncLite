@@ -17,6 +17,7 @@
   "triggers": { "crons": ["31 3 * * *"] },
   "vars": {
     "CAPTURE_CONNECTOR_ENABLED": "false",
+    "PLAINSPACE_URL": "",
     "PUBLIC_URL": "http://localhost:8787",
     "CORS_ORIGINS": "https://app.super-productivity.com",
   },

@@ -46,6 +46,11 @@ export interface CapturePayload {
   dueTime?: string;
   /** Optional within v1; apps that predate it add a one-off task. */
   repeat?: CaptureRepeat;
+  /**
+   * Title of an existing project, matched on the importing device; optional
+   * within v1, apps that predate it (or find no single match) use the Inbox.
+   */
+  project?: string;
   /** `YYYY-MM-DD`; optional within v1, ignored by apps that predate it. */
   deadlineDate?: string;
   /** `HH:MM`, local to the importing device; only with `deadlineDate`. */
@@ -89,20 +94,23 @@ export const enqueueCapture = async (
     if (grants.length === 0) return 'revoked';
 
     const now = payload.createdAt;
+    // Keep the pre-project byte sequence for captures without a project so a
+    // rolling deployment recognizes receipts written by the previous Worker.
+    // Project matching is case-insensitive in the app, so its receipt key is too.
+    const receiptContent = [
+      payload.title,
+      payload.notes,
+      payload.dueDate,
+      payload.dueTime,
+      payload.repeat,
+      ...(payload.project === undefined ? [] : [payload.project.normalize('NFC').toLowerCase()]),
+      payload.deadlineDate,
+      payload.deadlineTime,
+      payload.estimateMinutes,
+    ];
     const digest = createHmac('sha256', settings().AUTH_SECRET)
       .update('capture-receipt\0')
-      .update(
-        JSON.stringify([
-          payload.title,
-          payload.notes,
-          payload.dueDate,
-          payload.dueTime,
-          payload.repeat,
-          payload.deadlineDate,
-          payload.deadlineTime,
-          payload.estimateMinutes,
-        ]),
-      )
+      .update(JSON.stringify(receiptContent))
       .digest('hex');
     if (
       (
